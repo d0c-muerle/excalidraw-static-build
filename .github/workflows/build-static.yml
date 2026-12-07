@@ -94,6 +94,15 @@ jobs:
           remove(mocks, r'^import React from "react";\n')
           remove(mocks, r'^import type \{ parseMermaidToExcalidraw \}[^\n]*\n')
           remove(mocks, r'^export const mockMermaidToExcalidraw = .*?^\};\n\n')
+          from subprocess import check_output
+
+          config = Path('excalidraw-app/vite.config.mts')
+          source = config.read_text()
+          revision_date = check_output(['git', 'show', '-s', '--format=%cI', 'HEAD'], text=True).strip()
+          assert source.count('      Sitemap({\n') == 1 and source.count('        workbox: {\n') == 1
+          source = source.replace('      Sitemap({\n', f'      Sitemap({{\n        lastmod: new Date("{revision_date}"),\n')
+          source = source.replace('        workbox: {\n', '        workbox: {\n          sourcemap: false,\n')
+          config.write_text(source)
           manifest = editor + 'package.json'
           assert '@excalidraw/mermaid-to-excalidraw' in json.loads(Path(manifest).read_text())['dependencies']
           remove(manifest, r'^    "@excalidraw/mermaid-to-excalidraw": [^\n]*,\n')
@@ -147,7 +156,7 @@ jobs:
             test -f "$dir/excalidraw-app/build/index.html"
             (cd "$dir/excalidraw-app/build" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "evidence/$build.sha256"
           done
-          cmp evidence/first.sha256 evidence/second.sha256
+          diff -u evidence/first.sha256 evidence/second.sha256
       - name: Check emitted modules, chunks, workers, and source maps
         run: |
           set -euo pipefail
