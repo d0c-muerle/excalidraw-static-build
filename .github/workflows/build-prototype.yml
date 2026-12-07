@@ -1,0 +1,203 @@
+name: Build isolated static whiteboard prototype
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-prototype.yml']
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      NODE_IMAGE: docker.io/library/node@sha256:e9891237dfbb1de60ce19e9ff9fac5d73ad9c37da303ad72ff2a425ad1057e71
+      UPSTREAM_REVISION: b2b2815954f6561f0980bef8997750dabec16e87
+    steps:
+      - name: Fetch and verify the source and build image
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/excalidraw/excalidraw.git "$UPSTREAM_REVISION"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM_REVISION"
+          printf '%s  upstream/yarn.lock\n' a2a92a778255e83a576290948a23db0d05ec4ee994dd43c1d368a3979f16ecd0 | sha256sum --check
+          manifest=4542f30bea392b833822d0e7db4fa2220e6706ca962c082add2665159fa91758
+          docker buildx imagetools inspect --raw "docker.io/excalidraw/excalidraw@sha256:$manifest" > original-manifest.json
+          printf '%s  original-manifest.json\n' "$manifest" | sha256sum --check
+          docker pull --platform linux/amd64 "$NODE_IMAGE"
+          mkdir evidence
+          cp upstream/yarn.lock original-yarn.lock
+          cp upstream/LICENSE evidence/LICENSE
+          printf 'revision %s\noriginal manifest %s\nbuild image %s\n' "$UPSTREAM_REVISION" "$manifest" "$NODE_IMAGE" > evidence/provenance.txt
+      - name: Remove diagram entry points and the adapter declaration
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          def remove(file, pattern):
+              path = Path(file)
+              output, count = re.subn(pattern, '', path.read_text(), count=1, flags=re.M | re.S)
+              if count != 1:
+                  raise SystemExit(f'Expected edit did not match: {file}: {pattern}')
+              path.write_text(output)
+
+          editor = 'packages/excalidraw/'
+          components = editor + 'components/'
+          app = components + 'App.tsx'
+          remove(app, r'^import \{ isMaybeMermaidDefinition \} from "\.\./mermaid";\n\n')
+          remove(app, r'^    // -+ Successful Mermaid -+\n.*?(?=^    // -+ Pure embeddable URLs)')
+          for name in ('Actions.tsx', 'MobileToolBar.tsx'):
+              file = components + name
+              remove(file, r'^import \{ useTunnels \} from "\.\./context/tunnels";\n')
+              remove(file, r'^  mermaidLogoIcon,\n')
+              remove(file, r'^  const \{ TTDDialogTriggerTunnel \} = useTunnels\(\);\n\n')
+              remove(file, r'^          \{app\.props\.aiEnabled !== false && <TTDDialogTriggerTunnel\.Out />\}\n.*?\{t\("toolBar\.mermaidToExcalidraw"\)\}\n          </DropdownMenu\.Item>\n')
+          palette = components + 'CommandPalette/CommandPalette.tsx'
+          remove(palette, r'^  mermaidLogoIcon,\n')
+          remove(palette, r'^  brainIconThin,\n')
+          remove(palette, r'^        \{\n          label: [^\n]*labels\.textToDiagram[^\n]*\n.*?^        \},\n')
+          remove(palette, r'^        \{\n          label: [^\n]*toolBar\.mermaidToExcalidraw[^\n]*\n.*?^        \},\n')
+          layer = components + 'LayerUI.tsx'
+          remove(layer, r'^import \{ TTDDialog \} from "\./TTDDialog/TTDDialog";\n')
+          remove(layer, r'^      \{appState\.openDialog\?\.name === "ttd" && <TTDDialog __fallback />\}\n')
+          remove(editor + 'index.tsx', r'^export \{ TTDDialog \}[^\n]*\nexport \{ TTDDialogTrigger \}[^\n]*\nexport \{ TTDStreamFetch \}[^\n]*\n')
+          remove('excalidraw-app/App.tsx', r'^  TTDDialogTrigger,\n')
+          remove('excalidraw-app/App.tsx', r'^        <TTDDialogTrigger />\n')
+          ai = 'excalidraw-app/components/AI.tsx'
+          remove(ai, r'^  TTDDialog,\n  TTDStreamFetch,\n')
+          remove(ai, r'^import \{ TTDIndexedDBAdapter \}[^\n]*\n\n')
+          remove(ai, r'^\n      <TTDDialog\n.*?^      />\n')
+          remove(editor + 'index.tsx', r'^export type \{\n  TTDPersistenceAdapter,\n  SavedChat,\n  SavedChats,\n\} from "\./components/TTDDialog/types";\n')
+          clipboard = editor + 'tests/clipboard.test.tsx'
+          remove(clipboard, r'^import \{ mockMermaidToExcalidraw \}[^\n]*\n')
+          remove(clipboard, r'^\ndescribe\("clipboard - pasting mermaid definition", \(\) => \{.*?\n\}\);\n?\Z')
+          with Path(clipboard).open('a') as tests:
+              tests.write('''
+
+          it("pastes diagram-like input as ordinary text", async () => {
+            pasteWithCtrlCmdV("flowchart TD\\nA");
+            await waitFor(() => {
+              expect(h.elements).toHaveLength(2);
+              expect(h.elements).toEqual(expect.arrayContaining([
+                expect.objectContaining({ type: "text", text: "flowchart TD" }),
+                expect.objectContaining({ type: "text", text: "A" }),
+              ]));
+            });
+          });
+          ''')
+          mocks = editor + 'tests/helpers/mocks.ts'
+          remove(mocks, r'^import \* as MermaidToExcalidraw[^\n]*\n')
+          remove(mocks, r'^import React from "react";\n')
+          remove(mocks, r'^import type \{ parseMermaidToExcalidraw \}[^\n]*\n')
+          remove(mocks, r'^export const mockMermaidToExcalidraw = .*?^\};\n\n')
+          from subprocess import check_output
+
+          config = Path('excalidraw-app/vite.config.mts')
+          source = config.read_text()
+          revision_date = check_output(['git', 'show', '-s', '--format=%cI', 'HEAD'], text=True).strip()
+          assert source.count('      Sitemap({\n') == 1 and source.count('        workbox: {\n') == 1
+          source = source.replace('      Sitemap({\n', f'      Sitemap({{\n        lastmod: new Date("{revision_date}"),\n')
+          source = source.replace('        workbox: {\n', '        workbox: {\n          sourcemap: false,\n')
+          config.write_text(source)
+          manifest = editor + 'package.json'
+          assert '@excalidraw/mermaid-to-excalidraw' in json.loads(Path(manifest).read_text())['dependencies']
+          remove(manifest, r'^    "@excalidraw/mermaid-to-excalidraw": [^\n]*,\n')
+          PY
+          git rm -r -- packages/excalidraw/components/TTDDialog packages/excalidraw/tests/MermaidToExcalidraw.test.tsx excalidraw-app/data/TTDStorage.ts
+          git diff HEAD --check
+          git diff HEAD --stat
+      - name: Prune the lock and check surviving pins
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 -v "$PWD/upstream:/opt/node_app" -w /opt/node_app "$NODE_IMAGE" bash -ec '
+            node --version
+            yarn --version
+            yarn install --ignore-scripts --non-interactive --network-timeout 120000
+            rm -rf node_modules
+            find packages excalidraw-app examples -name node_modules -type d -prune -exec rm -rf {} +
+          '
+          sudo chown -R "$(id -u):$(id -g)" upstream
+          python3 - <<'PY'
+          import csv
+          import re
+          from pathlib import Path
+
+          def entries(file):
+              content = Path(file).read_text()
+              matches = re.finditer(r'^([^ #\n][^\n]*):\n((?: +[^\n]*\n)+)', content, re.M)
+              return {selector: match[2] for match in matches for selector in next(csv.reader([match[1]], skipinitialspace=True))}
+
+          original = entries('original-yarn.lock')
+          pruned = entries('upstream/yarn.lock')
+          assert len(original) > 1400 and pruned, 'Incomplete lock parse'
+          changed = [selector for selector, body in pruned.items() if original.get(selector) != body]
+          assert not changed, f'New or changed dependency pins: {changed}'
+          assert not any(re.match(r'(@excalidraw/mermaid-to-excalidraw|mermaid|@mermaid-js/parser)@', key) for key in pruned), 'Mermaid dependency survived'
+          print(f'Unchanged surviving selectors: {len(pruned)}; removed selectors: {len(original)-len(pruned)}')
+          PY
+          git -C upstream diff HEAD --check
+          git -C upstream diff HEAD --no-ext-diff > evidence/source.patch
+          cp upstream/yarn.lock evidence/yarn.lock
+          printf '%s  evidence/source.patch\n%s  evidence/yarn.lock\n' 0acb1479ef4234e0abcd2c0cf434a6c8c37648f9fbfab4c7222878eac52439cf fff198865e05528225b24fef2079ba9f44f4efd8dd4adcd4a0fa50eb4a88e402 | sha256sum --check
+          sha256sum evidence/LICENSE evidence/source.patch evidence/yarn.lock >> evidence/provenance.txt
+      - name: Compile once with the verified frozen lock
+        run: |
+          set -euo pipefail
+          dir="$PWD/upstream"
+          docker run --rm --platform linux/amd64 -v "$dir:/opt/node_app" -w /opt/node_app "$NODE_IMAGE" \
+            yarn install --frozen-lockfile --ignore-scripts --non-interactive --network-timeout 120000
+          docker run --rm --platform linux/amd64 --network none -v "$dir:/opt/node_app" -w /opt/node_app \
+            -e NODE_ENV=production -e npm_config_target_arch=amd64 "$NODE_IMAGE" yarn build:app:docker
+          test -s "$dir/excalidraw-app/build/index.html"
+          cp -a "$dir/excalidraw-app/build" evidence/static
+          cp evidence/LICENSE evidence/static/LICENSE
+          (cd evidence/static && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > evidence/candidate.sha256
+      - name: Preserve the complete static build before verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: c009-prototype-static
+          path: evidence/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
+      - name: Verify the shipped module graph and Mermaid exclusion
+        run: |
+          set -euo pipefail
+          (cd evidence/static && sha256sum --strict --check ../candidate.sha256) > evidence/inventory-check.txt
+          python3 - <<'PY' | tee evidence/static-review.txt
+          import json
+          import re
+          from pathlib import Path
+
+          root = Path('evidence/static')
+          files = {str(p.relative_to(root)): p for p in root.rglob('*') if p.is_file()}
+          scripts = {n: p.read_text() for n, p in files.items() if p.suffix in ('.js', '.mjs', '.html')}
+          maps = {n: json.loads(p.read_text()) for n, p in files.items() if n.endswith('.js.map')}
+          patterns = re.compile(r'(^|[/\\])mermaid(?:[/\\@.-]|$)|@mermaid-js|mermaid-to-excalidraw|/TTDDialog/', re.I)
+          markers = re.compile(r'parseMermaidToExcalidraw|@mermaid-js/|mermaid-to-excalidraw|assets/mermaid[-.]|text-to-diagram/chat-streaming', re.I)
+          names = sorted((Path(n).name for n in scripts), key=len, reverse=True)
+          references = re.compile('|'.join(map(re.escape, names)))
+          graph = {n: {'emittedReferences': sorted(set(references.findall(code))),
+                       'sources': maps.get(n + '.map', {}).get('sources', [])} for n, code in scripts.items()}
+          Path('evidence/module-graph.json').write_text(json.dumps(graph, indent=2, sort_keys=True) + '\n')
+          bad = [f'{n}: {source}' for n, item in maps.items() for source in item['sources'] if patterns.search(source)]
+          bad += [n for n, code in scripts.items() if markers.search(code)]
+          bad += [n for n in files if patterns.search(n)]
+          result = {'files': len(files), 'scripts': len(scripts), 'maps': len(maps), 'hits': sorted(set(bad))}
+          print(json.dumps(result))
+          assert maps and scripts and not bad, 'Emitted Mermaid exclusion failed'
+          PY
+      - name: Preserve verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: c009-prototype-verification
+          path: |
+            evidence/static-review.txt
+            evidence/module-graph.json
+            evidence/inventory-check.txt
+          if-no-files-found: warn
+          retention-days: 7
