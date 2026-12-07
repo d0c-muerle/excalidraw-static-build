@@ -1,0 +1,42 @@
+name: Verify upstream build inputs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-inputs.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Verify source, OCI manifest, and lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=b2b2815954f6561f0980bef8997750dabec16e87
+          manifest=4542f30bea392b833822d0e7db4fa2220e6706ca962c082add2665159fa91758
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/excalidraw/excalidraw.git "$revision"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$revision"
+          cd upstream
+          printf '%s  yarn.lock\n' a2a92a778255e83a576290948a23db0d05ec4ee994dd43c1d368a3979f16ecd0 | sha256sum --check
+          docker buildx imagetools inspect --raw "docker.io/excalidraw/excalidraw@sha256:$manifest" > "$RUNNER_TEMP/upstream-manifest.json"
+          printf '%s  %s\n' "$manifest" "$RUNNER_TEMP/upstream-manifest.json" | sha256sum --check
+          test -s LICENSE
+          cat Dockerfile
+      - name: Verify frozen dependency installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=docker.io/library/node@sha256:e9891237dfbb1de60ce19e9ff9fac5d73ad9c37da303ad72ff2a425ad1057e71
+          docker pull --platform linux/amd64 "$image"
+          docker run --rm --platform linux/amd64 --mount "type=bind,src=$PWD/upstream,dst=/source,readonly" "$image" bash -ec '
+            node --version
+            yarn --version
+            cp -a /source /tmp/upstream
+            cd /tmp/upstream
+            yarn install --frozen-lockfile --ignore-scripts --non-interactive
+            printf "%s  yarn.lock\n" a2a92a778255e83a576290948a23db0d05ec4ee994dd43c1d368a3979f16ecd0 | sha256sum --check
+          '
