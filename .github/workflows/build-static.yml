@@ -71,12 +71,36 @@ jobs:
           remove(ai, r'^  TTDDialog,\n  TTDStreamFetch,\n')
           remove(ai, r'^import \{ TTDIndexedDBAdapter \}[^\n]*\n\n')
           remove(ai, r'^\n      <TTDDialog\n.*?^      />\n')
+          remove(editor + 'index.tsx', r'^export type \{\n  TTDPersistenceAdapter,\n  SavedChat,\n  SavedChats,\n\} from "\./components/TTDDialog/types";\n')
+          clipboard = editor + 'tests/clipboard.test.tsx'
+          remove(clipboard, r'^import \{ mockMermaidToExcalidraw \}[^\n]*\n')
+          remove(clipboard, r'^\ndescribe\("clipboard - pasting mermaid definition", \(\) => \{.*?\n\}\);\n?\Z')
+          with Path(clipboard).open('a') as tests:
+              tests.write('''
+
+          it("pastes diagram-like input as ordinary text", async () => {
+            pasteWithCtrlCmdV("flowchart TD\\nA");
+            await waitFor(() => {
+              expect(h.elements).toHaveLength(2);
+              expect(h.elements).toEqual(expect.arrayContaining([
+                expect.objectContaining({ type: "text", text: "flowchart TD" }),
+                expect.objectContaining({ type: "text", text: "A" }),
+              ]));
+            });
+          });
+          ''')
+          mocks = editor + 'tests/helpers/mocks.ts'
+          remove(mocks, r'^import \* as MermaidToExcalidraw[^\n]*\n')
+          remove(mocks, r'^import React from "react";\n')
+          remove(mocks, r'^import type \{ parseMermaidToExcalidraw \}[^\n]*\n')
+          remove(mocks, r'^export const mockMermaidToExcalidraw = .*?^\};\n\n')
           manifest = editor + 'package.json'
           assert '@excalidraw/mermaid-to-excalidraw' in json.loads(Path(manifest).read_text())['dependencies']
           remove(manifest, r'^    "@excalidraw/mermaid-to-excalidraw": [^\n]*,\n')
           PY
-          git diff --check
-          git diff --stat
+          git rm -r -- packages/excalidraw/components/TTDDialog packages/excalidraw/tests/MermaidToExcalidraw.test.tsx excalidraw-app/data/TTDStorage.ts
+          git diff HEAD --check
+          git diff HEAD --stat
       - name: Prune the lock and check surviving pins
         run: |
           set -euo pipefail
@@ -106,8 +130,8 @@ jobs:
           assert not any(re.match(r'(@excalidraw/mermaid-to-excalidraw|mermaid|@mermaid-js/parser)@', key) for key in pruned), 'Mermaid dependency survived'
           print(f'Unchanged surviving selectors: {len(pruned)}; removed selectors: {len(original)-len(pruned)}')
           PY
-          git -C upstream diff --check
-          git -C upstream diff --no-ext-diff > evidence/source.patch
+          git -C upstream diff HEAD --check
+          git -C upstream diff HEAD --no-ext-diff > evidence/source.patch
           cp upstream/yarn.lock evidence/yarn.lock
           sha256sum evidence/LICENSE evidence/source.patch evidence/yarn.lock >> evidence/provenance.txt
       - name: Build twice from clean inputs
